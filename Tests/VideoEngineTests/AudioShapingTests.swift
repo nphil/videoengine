@@ -317,6 +317,32 @@ struct AudioShapingTests {
         #expect(Set(packets.map { Int($0.pointer.pointee.size) }) == [2560])
     }
 
+    @Test func packetsTheDecoderRejectsBecomeSilenceOfTheirLength() throws {
+        func packetCount(rejecting broken: Range<Int>) throws -> Int {
+            let source = try SyntheticAudio.PCMSource(channels: 2)
+            let sink = try SyntheticAudio.Sink()
+            let reencoder = try AudioReencoder(stream: source.stream, output: sink.stream, channels: 2, bitRate: 192_000)
+            var count = 0
+            for first in stride(from: 0, to: 2 * Self.rate, by: 1024) {
+                guard broken.contains(first) else {
+                    count += try source.feed(reencoder, first: first, samples: 1024).count
+                    continue
+                }
+                // One byte is less than a sample, which the PCM decoder refuses.
+                let bad = try FFPacket()
+                try SyntheticAudio.check(av_new_packet(bad.pointer, 1), "packet")
+                bad.pointer.pointee.pts = Int64(first)
+                bad.pointer.pointee.dts = Int64(first)
+                count += try withExtendedLifetime(bad) { try reencoder.process(bad.pointer) }.count
+            }
+            return count + (try reencoder.process(nil)).count
+        }
+        let whole = try packetCount(rejecting: 0..<0)
+        // A quarter of a second is 12 packets of 1024 samples.
+        let holed = try packetCount(rejecting: Self.rate..<Self.rate + 12 * 1024)
+        #expect(abs(whole - holed) <= 1, "\(whole) packets, \(holed) with a hole")
+    }
+
     @Test func theReencoderAppliesShapingToTheEncodedAudio() throws {
         func packetCount(_ shaping: AudioShaping?) throws -> Int {
             let source = try SyntheticAudio.PCMSource(channels: 6)
