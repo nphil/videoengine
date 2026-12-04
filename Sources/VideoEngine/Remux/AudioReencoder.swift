@@ -15,12 +15,21 @@ final class AudioReencoder {
     private let decoded: FFFrame
     private let resampled: FFFrame
     private let encoderInput: FFFrame
+    private let silence: FFFrame
     private let sourceTimeBase: AVRational
     private let channels: Int32
     private var resampler: OpaquePointer?
     private let fifo: OpaquePointer
     /// Next encoder timestamp, in samples; set from the first decoded frame.
     private var nextPTS: Int64?
+    /// Where the last decoded frame ended, in samples at its own rate, for the silence a rejected packet leaves.
+    private var decodedEnd: Int64?
+    /// Packets the decoder has refused since it last gave a frame.
+    private var rejected = 0
+    /// A decoder that refuses this many packets in a row is not going to decode the stream: 5 s of AAC frames.
+    private static let rejectedLimit = 250
+    /// The shortest hole that is filled. Matroska rounds timestamps to the millisecond, 48 samples at 48 kHz.
+    private static let gapFloor: Int64 = 256
     /// Names the encoder in error messages.
     private let label: String
     /// What is applied to the decoded audio, or nil when it goes to the encoder as it is.
@@ -101,6 +110,7 @@ final class AudioReencoder {
         decoded = try FFFrame()
         resampled = try FFFrame()
         encoderInput = try FFFrame()
+        silence = try FFFrame()
         guard let resampler = swr_alloc() else { throw VideoEngineError.outOfMemory }
         self.resampler = resampler
         guard let fifo = av_audio_fifo_alloc(context.pointee.sample_fmt, self.channels, 4096) else {
@@ -116,15 +126,23 @@ final class AudioReencoder {
     }
 
     /// Takes a source packet's reference, or nil at the end of the stream, and returns the encoded packets
-    /// ready so far. A packet the decoder rejects loses its samples, not the run.
+    /// ready so far. A packet the decoder rejects loses its samples, not the run, and silence of its length
+    /// keeps the sound in step with the picture: FFmpeg 9.1 has no decoder for xHE-AAC's speech frames (USAC
+    /// LPD), 98 of 68956 packets in one episode's track, and whether a refusal comes back from the send or
+    /// from the receive depends on the decoder. A run of refusals is a stream it cannot decode, and fails.
     func process(_ packet: UnsafeMutablePointer<AVPacket>?) throws -> [FFPacket] {
-        _ = avcodec_send_packet(decoder.pointer, packet)
+        let sent = avcodec_send_packet(decoder.pointer, packet)
         if let packet { av_packet_unref(packet) }
+        if sent < 0, sent != FF.eagain, sent != FF.averrorEOF { try reject(sent) }
         var output: [FFPacket] = []
         while true {
             let received = avcodec_receive_frame(decoder.pointer, decoded.pointer)
             if received == FF.eagain || received == FF.averrorEOF { break }
-            guard received >= 0 else { throw VideoEngineError.failure("decode audio", received) }
+            guard received >= 0 else {
+                try reject(received)
+                break
+            }
+            rejected = 0
             // A container that only counts channels gives frames no layout, which the resampler would not
             // accept again after it took the default itself.
             let count = decoded.pointer.pointee.ch_layout.nb_channels
@@ -135,6 +153,7 @@ final class AudioReencoder {
                 let start = decoded.pointer.pointee.best_effort_timestamp
                 nextPTS = start == FF.noPTS ? 0 : av_rescale_q(start, sourceTimeBase, encoder.pointer.pointee.time_base)
             }
+            try fillGap(before: decoded.pointer)
             try shape(decoded.pointer)
             av_frame_unref(decoded.pointer)
             try encode(into: &output, final: false)
@@ -149,6 +168,41 @@ final class AudioReencoder {
             try receive(into: &output)
         }
         return output
+    }
+
+    private func reject(_ code: Int32) throws {
+        rejected += 1
+        guard rejected <= Self.rejectedLimit else { throw VideoEngineError.failure("decode audio", code) }
+    }
+
+    /// Sends silence for the samples missing between the last decoded frame and this one, up to 10 s, the
+    /// way the frame itself goes, so a shaping delay applies to it too.
+    private func fillGap(before frame: UnsafeMutablePointer<AVFrame>) throws {
+        let rate = Int64(frame.pointee.sample_rate)
+        let stamp = frame.pointee.best_effort_timestamp
+        guard rate > 0, stamp != FF.noPTS else {
+            decodedEnd = decodedEnd.map { $0 + Int64(frame.pointee.nb_samples) }
+            return
+        }
+        let start = av_rescale_q(stamp, sourceTimeBase, AVRational(num: 1, den: Int32(rate)))
+        defer { self.decodedEnd = start + Int64(frame.pointee.nb_samples) }
+        guard let end = decodedEnd, start - end >= Self.gapFloor, start - end <= 10 * rate else { return }
+        let samples = Int32(start - end)
+        let quiet = silence.pointer
+        av_frame_unref(quiet)
+        quiet.pointee.nb_samples = samples
+        quiet.pointee.format = frame.pointee.format
+        quiet.pointee.sample_rate = frame.pointee.sample_rate
+        var result = av_channel_layout_copy(&quiet.pointee.ch_layout, &frame.pointee.ch_layout)
+        guard result >= 0 else { throw VideoEngineError.failure("set silence layout", result) }
+        result = av_frame_get_buffer(quiet, 0)
+        guard result >= 0 else { throw VideoEngineError.failure("allocate silence", result) }
+        result = av_samples_set_silence(
+            quiet.pointee.extended_data, 0, samples, frame.pointee.ch_layout.nb_channels, AVSampleFormat(rawValue: frame.pointee.format)
+        )
+        guard result >= 0 else { throw VideoEngineError.failure("write silence", result) }
+        try shape(quiet)
+        av_frame_unref(quiet)
     }
 
     /// Passes a decoded frame, or nil at the end of the stream, through the shaping graph, if the plan has
