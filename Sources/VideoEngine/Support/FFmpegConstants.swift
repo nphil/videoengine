@@ -36,6 +36,8 @@ enum FF {
     static let swsArea: Int32 = 1 << 5
     static let packetFlagKey: Int32 = 1
     static let indexKeyframe: Int32 = 1
+    /// AV_PKT_FLAG_KEY.
+    static let packetKey: Int32 = 1
 
     static let dispositionDefault: Int32 = 1 << 0
     static let dispositionForced: Int32 = 1 << 6

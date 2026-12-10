@@ -172,6 +172,8 @@ public struct InitSegment: Sendable, Equatable {
     /// ISO/IEC 14496-15 Annex E: profile space and IDC, the compatibility flags bit-reversed in hex, tier and
     /// level, then the constraint bytes in hex without trailing zero bytes.
     private static func hevcCodec(_ entry: String, _ hvcC: BoxReader.Child, in data: Data) -> String {
+        // The fixed part of the record is 23 bytes; a shorter box would read the next box's bytes.
+        guard hvcC.end - hvcC.start >= 23 else { return entry }
         let first = BoxReader.byte(data, hvcC.start + 1)
         let space = ["", "A", "B", "C"][Int(first >> 6)]
         let tier = first & 0x20 != 0 ? "H" : "L"
