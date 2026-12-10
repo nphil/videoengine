@@ -45,6 +45,12 @@ struct InitSegmentTests {
             """)
     }
 
+    @Test func anEmptyHvcCBoxGivesTheEntryTypeAlone() throws {
+        let video = MP4.trak(entry: "hvc1", fields: MP4.visualFields(), children: MP4.box("hvcC", Data()) + Self.pq)
+        let segment = try #require(InitSegment(data: MP4.initSegment(video)))
+        #expect(segment.tracks.first?.codec == "hvc1")
+    }
+
     @Test func dolbyVisionProfile5IsItsOwnCodecInPQ() throws {
         let video = MP4.trak(entry: "dvh1", fields: MP4.visualFields(width: 1920, height: 1080),
                              children: Self.main10 + Self.dolbyVision("dvcC", profile: 5, level: 6, compatibility: 0))

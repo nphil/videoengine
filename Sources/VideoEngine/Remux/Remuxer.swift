@@ -286,6 +286,7 @@ struct Remuxer: Sendable {
             contentChanged()
         }
         defer { output.close() }
+        let pending = try completeVideoParameterSets(of: input.context, videoIndex: videoIndex)
         let (mapping, filters, reencoder) = try mapStreams(
             from: input.context, to: output.context, videoIndex: videoIndex, audio: audio, plan: plan
         )
@@ -304,7 +305,7 @@ struct Remuxer: Sendable {
         }
         try copyPackets(
             from: input, to: output, mapping: mapping, videoIndex: videoIndex, filters: filters, reencoder: reencoder,
-            subtitles: subtitles, profile81: profile81, sealer: sealer, afterWrite: announceWhenReady
+            subtitles: subtitles, profile81: profile81, sealer: sealer, pending: pending, afterWrite: announceWhenReady
         )
         run.markComplete()
         index.finish()
@@ -354,6 +355,48 @@ struct Remuxer: Sendable {
             lengthSize = DolbyVisionProfile81Converter.lengthSize(ofHVCC: record)
         }
         return DolbyVisionProfile81Converter(nalLengthSize: lengthSize)
+    }
+
+    /// A video stream whose record holds no parameter sets (Matroska keeps them in the stream only) would
+    /// get an empty `hvcC`/`avcC`, because the header is written before any packet. Reads up to the first
+    /// video keyframe, puts the parameter sets it carries into the stream's extradata, and returns the
+    /// packets read so the copy loop can take them first. Empty when nothing needed doing.
+    private func completeVideoParameterSets(
+        of format: UnsafeMutablePointer<AVFormatContext>, videoIndex: Int
+    ) throws -> [FFPacket] {
+        guard videoIndex >= 0, let parameters = format.pointee.streams[videoIndex]?.pointee.codecpar,
+              let extradata = parameters.pointee.extradata, parameters.pointee.extradata_size > 0 else { return [] }
+        let codec: ParameterSetRecord.Codec
+        switch parameters.pointee.codec_id {
+        case AV_CODEC_ID_HEVC: codec = .hevc
+        case AV_CODEC_ID_H264: codec = .h264
+        default: return []
+        }
+        let record = Array(UnsafeBufferPointer(start: extradata, count: Int(parameters.pointee.extradata_size)))
+        guard ParameterSetRecord.needsParameterSets(codec: codec, record: record) else { return [] }
+        var pending: [FFPacket] = []
+        while pending.count < Self.heldPacketLimit * 8 {
+            let owner = try FFPacket()
+            let result = av_read_frame(format, owner.pointer)
+            if result < 0 { break }
+            run.control.extendDeadline(by: options.stallTimeout)
+            let isKeyframe = Int(owner.pointer.pointee.stream_index) == videoIndex
+                && owner.pointer.pointee.flags & FF.packetKey != 0
+            pending.append(owner)
+            guard isKeyframe, let data = owner.pointer.pointee.data else { continue }
+            let keyframe = Array(UnsafeBufferPointer(start: data, count: Int(owner.pointer.pointee.size)))
+            if let rebuilt = ParameterSetRecord.completed(codec: codec, record: record, keyframe: keyframe) {
+                let buffer = av_mallocz(rebuilt.count + Int(AV_INPUT_BUFFER_PADDING_SIZE))
+                guard let buffer else { throw VideoEngineError.outOfMemory }
+                rebuilt.withUnsafeBytes { _ = memcpy(buffer, $0.baseAddress!, $0.count) }
+                av_freep(&parameters.pointee.extradata)
+                parameters.pointee.extradata = buffer.assumingMemoryBound(to: UInt8.self)
+                parameters.pointee.extradata_size = Int32(rebuilt.count)
+                logger.event("remux-parameter-sets", [("bytes", String(rebuilt.count))])
+            }
+            break
+        }
+        return pending
     }
 
     /// The mux plan for the chosen video stream and the audio the run copies.
@@ -563,9 +606,11 @@ struct Remuxer: Sendable {
     private func copyPackets(
         from input: DemuxInput, to output: MuxOutput, mapping: [Int], videoIndex: Int,
         filters: [Int: FFBitstreamFilter], reencoder: AudioReencoder?, subtitles: [Int: SubtitleTap],
-        profile81 converter: DolbyVisionProfile81Converter?, sealer: FragmentSealer, afterWrite: () -> Void
+        profile81 converter: DolbyVisionProfile81Converter?, sealer: FragmentSealer, pending: [FFPacket],
+        afterWrite: () -> Void
     ) throws {
         var profile81 = converter
+        var pending = pending
         // The reading thread's progress and end go to these tracks directly; a picture stream's text track
         // hears of them through its worker, once the text is read (`PictureTextWorker`).
         let textTracks = run.subtitles.filter { !$0.isRecognizedFromPicture }.compactMap(\.webVTT)
@@ -711,7 +756,12 @@ struct Remuxer: Sendable {
                 pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0)
                 logger.event("remux-qos", [("class", "utility"), ("lead_s", String(format: "%.1f", videoSeconds - run.playhead))])
             }
-            let result = av_read_frame(input.context, packet)
+            var result: Int32 = 0
+            if pending.isEmpty {
+                result = av_read_frame(input.context, packet)
+            } else {
+                av_packet_move_ref(packet, pending.removeFirst().pointer)
+            }
             if result == FF.averrorEOF, input.readError == nil { break }
             if result < 0 { throw input.readError ?? input.failure(code: result) }
             run.control.extendDeadline(by: options.stallTimeout)
