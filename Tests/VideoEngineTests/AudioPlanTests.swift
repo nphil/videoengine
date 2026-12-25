@@ -23,6 +23,8 @@ struct AudioPlanTests {
         // AAC-LC stereo and HE-AAC with explicit SBR copy; a program config element (channels 0) does not.
         #expect(action(stream(0, "aac", asc: [0x11, 0x90])) == .copy)
         #expect(action(stream(0, "aac", asc: [0x29, 0x90])) == .copy)
+        // xHE-AAC: the escaped object type 42.
+        #expect(action(stream(0, "aac", asc: [0xF9, 0x46, 0x40])) == .copy)
         #expect(action(stream(0, "aac", asc: [0x11, 0x80])) == .reencode(channels: 2, bitRate: 192_000))
         #expect(action(stream(0, "eac3", channels: 6)) == .copy)
         #expect(action(stream(0, "eac3", channels: 8)) == .copyCore)
