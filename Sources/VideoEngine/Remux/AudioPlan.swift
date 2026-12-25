@@ -121,8 +121,9 @@ struct AudioPlan: Equatable {
         return AudioPlan(streamIndex: stream.index, codec: stream.codec, action: action, shaping: shaping)
     }
 
-    /// AAC-LC with a channel configuration, or HE-AAC with explicit SBR (object type 5 or 29). Implicit
-    /// SBR and a program config element (configuration 0) are unproven in AVPlayer.
+    /// AAC-LC with a channel configuration, HE-AAC with explicit SBR (object type 5 or 29), or xHE-AAC
+    /// (42). Implicit SBR and a program config element (configuration 0) are unproven in AVPlayer.
+    /// xHE-AAC is left to the player because FFmpeg cannot decode its speech frames.
     static func isPlayableAAC(_ config: [UInt8]) -> Bool {
         func bits(_ start: Int, _ count: Int) -> Int? {
             guard (start + count + 7) / 8 <= config.count else { return nil }
@@ -132,6 +133,8 @@ struct AudioPlan: Equatable {
         }
         guard let objectType = bits(0, 5), let frequencyIndex = bits(5, 4) else { return false }
         if objectType == 5 || objectType == 29 { return true }
+        // Object type 31 escapes to 32 plus the next six bits.
+        if objectType == 31 { return bits(5, 6) == 42 - 32 }
         // Frequency index 15 is followed by the rate itself in 24 bits.
         guard objectType == 2, let channels = bits(frequencyIndex == 15 ? 33 : 9, 4) else { return false }
         return channels != 0
