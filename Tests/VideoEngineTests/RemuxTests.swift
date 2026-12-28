@@ -236,6 +236,11 @@ struct RemuxSessionTests {
             try await Task.sleep(for: .milliseconds(20))
         }
         #expect(session.progress.mediaSeconds >= 30)
+        // The playlist lists whole segments only, so it trails what is written by less than one of them.
+        let progress = session.progress
+        #expect(progress.targetDuration >= 10)
+        #expect(progress.sealedSeconds > 0 && progress.sealedSeconds <= progress.mediaSeconds + 0.1)
+        #expect(progress.mediaSeconds - progress.sealedSeconds <= progress.targetDuration + 0.5)
 
         let back = try await session.seekReusing(to: 10)
         #expect(back.reused)

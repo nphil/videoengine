@@ -62,6 +62,12 @@ public struct RemuxProgress: Sendable, Equatable {
     public var bytesWritten: Int64
     /// Media time produced so far, on the output timeline (0 at the run's start point).
     public var mediaSeconds: TimeInterval
+    /// How much of `mediaSeconds` the playlist lists (v3.2.0): the segments written to their end. It trails by up
+    /// to one segment, which a file with a keyframe every 10 s makes 10 s long, and a player plays no further than
+    /// this until it reads the playlist again.
+    public var sealedSeconds: TimeInterval = 0
+    /// The playlist's target duration, after which a player reads it again; 0 until the source is open (v3.2.0).
+    public var targetDuration: TimeInterval = 0
     public var packets: Int
     /// True while production waits for the playhead.
     public var isPaced: Bool

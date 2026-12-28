@@ -41,8 +41,12 @@ final class RemuxRun: Sendable {
     }
 
     var progress: RemuxProgress {
-        let (progress, source, complete) = state.withLock { ($0.progress, $0.source, $0.complete) }
+        let (progress, source, complete, index) = state.withLock { ($0.progress, $0.source, $0.complete, $0.index) }
         var current = progress
+        if let index {
+            current.sealedSeconds = index.sealedDuration
+            current.targetDuration = TimeInterval(index.targetDuration)
+        }
         current.sourceBytesPerSecond = source?.bytesPerSecond
         current.sourceLatency = source?.latency
         current.isFetching = source?.isFetching ?? false
