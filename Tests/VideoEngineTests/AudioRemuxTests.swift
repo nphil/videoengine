@@ -83,6 +83,19 @@ struct AudioRemuxTests {
         #expect(eac3.audioPlans.first?.contains("eac3") == true)
     }
 
+    /// 5.1 at 1,536 kbit/s comes in frames of three blocks, two to an MP4 sample, which Apple's decoder refuses.
+    @Test func dolbyIsCopiedOnlyInFullFrames() async throws {
+        for (bitRate, action, codec) in [(640_000, "copy", ",ec-3\""), (1_536_000, "reencode", ",mp4a.40.2\"")] {
+            let source = Fixture.temporaryURL(".mkv")
+            defer { try? FileManager.default.removeItem(at: source) }
+            try SyntheticAudio.writeSurroundMatroska(to: source, seconds: 3, dolbyBitRate: bitRate)
+            let outcome = try await remux(source, audio: AudioPolicy())
+            #expect(outcome.audioPlans.count == 1)
+            #expect(outcome.audioPlans.first?.contains(":eac3:\(action)") == true, "\(outcome.audioPlans)")
+            #expect(outcome.master.contains(codec), "\(outcome.master)")
+        }
+    }
+
     @Test func shapingReencodesAudioThatWouldHaveBeenCopied() async throws {
         let fixture = try Fixture.url("h264-aac.mkv")
         let copied = try await remux(fixture, audio: AudioPolicy())

@@ -261,7 +261,17 @@ struct Remuxer: Sendable {
         emit(.opened(info))
 
         let videoIndex = Self.videoStream(of: input.context)
-        let audio = AudioPlan.decide(Self.audioFacts(of: input.context), policy: options.audio, forceReencode: forceAudioReencode)
+        var facts = Self.audioFacts(of: input.context)
+        var audio = AudioPlan.decide(facts, policy: options.audio, forceReencode: forceAudioReencode)
+        var pending: [FFPacket] = []
+        if audio?.copiedCodec == "eac3", let row = facts.firstIndex(where: { $0.index == audio?.streamIndex }) {
+            pending = try readAhead(input.context) { packet in
+                guard Int(packet.pointee.stream_index) == facts[row].index, let data = packet.pointee.data else { return false }
+                facts[row].dolbyBlocks = AudioStreamFacts.dolbyBlocks(inPacket: UnsafeBufferPointer(start: data, count: Int(packet.pointee.size)))
+                return true
+            }
+            audio = AudioPlan.decide(facts, policy: options.audio)
+        }
         retryableAudio = audio?.retriesAsAAC ?? false
         let plan = Self.plan(for: input.context, videoIndex: videoIndex, audio: audio, options: options)
         logger.event("remux-plan", [
@@ -269,7 +279,10 @@ struct Remuxer: Sendable {
             ("movflags", plan.movflags.joined(separator: "+")),
             ("audio", audio.map { "\($0.streamIndex):\($0.codec):\($0.action)" } ?? "none"),
         ])
-        if run.startTime > 0, videoIndex >= 0 { try seek(input, videoIndex: videoIndex) }
+        if run.startTime > 0, videoIndex >= 0 {
+            try seek(input, videoIndex: videoIndex)
+            pending = []
+        }
 
         let index = FragmentIndex(
             mediaName: "media.mp4", targetDuration: Self.targetDuration(of: input.context, videoIndex: videoIndex)
@@ -286,7 +299,7 @@ struct Remuxer: Sendable {
             contentChanged()
         }
         defer { output.close() }
-        let pending = try completeVideoParameterSets(of: input.context, videoIndex: videoIndex)
+        pending = try completeVideoParameterSets(of: input.context, videoIndex: videoIndex, pending: pending)
         let (mapping, filters, reencoder) = try mapStreams(
             from: input.context, to: output.context, videoIndex: videoIndex, audio: audio, plan: plan
         )
@@ -357,34 +370,45 @@ struct Remuxer: Sendable {
         return DolbyVisionProfile81Converter(nalLengthSize: lengthSize)
     }
 
+    /// Reads until `found` accepts a packet, and returns every packet read, `earlier` first, so the copy loop can
+    /// take them before it reads on. Gives up after a few hundred, or where the input ends.
+    private func readAhead(
+        _ format: UnsafeMutablePointer<AVFormatContext>, after earlier: [FFPacket] = [],
+        until found: (UnsafeMutablePointer<AVPacket>) throws -> Bool
+    ) throws -> [FFPacket] {
+        for owner in earlier where try found(owner.pointer) { return earlier }
+        var packets = earlier
+        while packets.count < Self.heldPacketLimit * 8 {
+            let owner = try FFPacket()
+            if av_read_frame(format, owner.pointer) < 0 { break }
+            run.control.extendDeadline(by: options.stallTimeout)
+            packets.append(owner)
+            if try found(owner.pointer) { break }
+        }
+        return packets
+    }
+
     /// A video stream whose record holds no parameter sets (Matroska keeps them in the stream only) would
     /// get an empty `hvcC`/`avcC`, because the header is written before any packet. Reads up to the first
     /// video keyframe, puts the parameter sets it carries into the stream's extradata, and returns the
-    /// packets read so the copy loop can take them first. Empty when nothing needed doing.
+    /// packets read so the copy loop can take them first: `pending` as it is when nothing needed doing.
     private func completeVideoParameterSets(
-        of format: UnsafeMutablePointer<AVFormatContext>, videoIndex: Int
+        of format: UnsafeMutablePointer<AVFormatContext>, videoIndex: Int, pending: [FFPacket]
     ) throws -> [FFPacket] {
         guard videoIndex >= 0, let parameters = format.pointee.streams[videoIndex]?.pointee.codecpar,
-              let extradata = parameters.pointee.extradata, parameters.pointee.extradata_size > 0 else { return [] }
+              let extradata = parameters.pointee.extradata, parameters.pointee.extradata_size > 0 else { return pending }
         let codec: ParameterSetRecord.Codec
         switch parameters.pointee.codec_id {
         case AV_CODEC_ID_HEVC: codec = .hevc
         case AV_CODEC_ID_H264: codec = .h264
-        default: return []
+        default: return pending
         }
         let record = Array(UnsafeBufferPointer(start: extradata, count: Int(parameters.pointee.extradata_size)))
-        guard ParameterSetRecord.needsParameterSets(codec: codec, record: record) else { return [] }
-        var pending: [FFPacket] = []
-        while pending.count < Self.heldPacketLimit * 8 {
-            let owner = try FFPacket()
-            let result = av_read_frame(format, owner.pointer)
-            if result < 0 { break }
-            run.control.extendDeadline(by: options.stallTimeout)
-            let isKeyframe = Int(owner.pointer.pointee.stream_index) == videoIndex
-                && owner.pointer.pointee.flags & FF.packetKey != 0
-            pending.append(owner)
-            guard isKeyframe, let data = owner.pointer.pointee.data else { continue }
-            let keyframe = Array(UnsafeBufferPointer(start: data, count: Int(owner.pointer.pointee.size)))
+        guard ParameterSetRecord.needsParameterSets(codec: codec, record: record) else { return pending }
+        return try readAhead(format, after: pending) { packet in
+            guard Int(packet.pointee.stream_index) == videoIndex, packet.pointee.flags & FF.packetKey != 0,
+                  let data = packet.pointee.data else { return false }
+            let keyframe = Array(UnsafeBufferPointer(start: data, count: Int(packet.pointee.size)))
             if let rebuilt = ParameterSetRecord.completed(codec: codec, record: record, keyframe: keyframe) {
                 let buffer = av_mallocz(rebuilt.count + Int(AV_INPUT_BUFFER_PADDING_SIZE))
                 guard let buffer else { throw VideoEngineError.outOfMemory }
@@ -394,9 +418,8 @@ struct Remuxer: Sendable {
                 parameters.pointee.extradata_size = Int32(rebuilt.count)
                 logger.event("remux-parameter-sets", [("bytes", String(rebuilt.count))])
             }
-            break
+            return true
         }
-        return pending
     }
 
     /// The mux plan for the chosen video stream and the audio the run copies.

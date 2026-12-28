@@ -55,6 +55,18 @@ struct AudioStreamFacts: Equatable {
     var isDefault: Bool
     /// The AAC AudioSpecificConfig; empty for other codecs.
     var audioSpecificConfig: [UInt8] = []
+    /// Audio blocks in the stream's first E-AC-3 frame; nil for other codecs and before a packet was read.
+    var dolbyBlocks: Int?
+
+    /// The blocks (256 samples each) of the E-AC-3 frame a packet starts with, 6 in most streams, or nil when it
+    /// does not start with one. A frame holds 4,096 bytes at most, so 5.1 above 1,024 kbit/s needs shorter ones.
+    static func dolbyBlocks(inPacket bytes: UnsafeBufferPointer<UInt8>) -> Int? {
+        // Sync word; stream type 2, substream 3, size 11; rate code 2, block code 2, mode 3, LFE 1; bitstream id 5.
+        guard bytes.count > 5, bytes[0] == 0x0B, bytes[1] == 0x77, bytes[5] >> 3 > 10 else { return nil }
+        // Rate code 3 halves the rate and puts another rate code where the block code would be.
+        guard bytes[4] >> 6 != 3 else { return 6 }
+        return [1, 2, 3, 6][Int(bytes[4] >> 4 & 3)]
+    }
 }
 
 /// The one audio stream a run maps, and whether it is copied or re-encoded. HLS allows a single audio
@@ -111,7 +123,9 @@ struct AudioPlan: Equatable {
             case "aac":
                 if isPlayableAAC(stream.audioSpecificConfig) { action = .copy }
             case "eac3":
-                action = stream.channels > 6 && policy.eac3Core ? .copyCore : .copy
+                // An MP4 sample is six blocks, so shorter frames go several to a sample, which Apple's decoder
+                // refuses (`!dat`, 560226676) whichever way the muxer is fed.
+                if stream.dolbyBlocks ?? 6 == 6 { action = stream.channels > 6 && policy.eac3Core ? .copyCore : .copy }
             case "flac", "alac":
                 if stream.channels <= 2, stream.sampleRate <= 96_000, stream.bitsPerSample <= 24 { action = .copy }
             default:

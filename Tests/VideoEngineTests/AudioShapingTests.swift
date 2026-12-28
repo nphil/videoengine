@@ -140,8 +140,9 @@ enum SyntheticAudio {
         return "no audio"
     }
 
-    /// A Matroska file with the video of `h264-aac.mkv` and `seconds` of 16-bit PCM 5.1 in place of its audio.
-    static func writeSurroundMatroska(to url: URL, seconds: Int) throws {
+    /// A Matroska file with the video of `h264-aac.mkv` and `seconds` of 5.1 in place of its audio: 16-bit PCM, or
+    /// E-AC-3 at `dolbyBitRate`.
+    static func writeSurroundMatroska(to url: URL, seconds: Int, dolbyBitRate: Int? = nil) throws {
         var input: UnsafeMutablePointer<AVFormatContext>?
         try check(avformat_open_input(&input, try Fixture.url("h264-aac.mkv").path, nil, nil), "open fixture")
         defer { avformat_close_input(&input) }
@@ -174,6 +175,10 @@ enum SyntheticAudio {
         parameters.pointee.block_align = 12
         parameters.pointee.bit_rate = Int64(16 * 6 * rate)
         audio.pointee.time_base = AVRational(num: 1, den: Int32(rate))
+        let tone = try PCMSource(channels: 6)
+        let dolby = try dolbyBitRate.map {
+            try AudioReencoder(stream: tone.stream, output: audio, channels: 6, bitRate: $0, encoding: .eac3)
+        }
         try check(avio_open(&output.pointee.pb, url.path, FF.avioFlagWrite), "open output file")
         try check(avformat_write_header(output, nil), "write header")
 
@@ -186,19 +191,21 @@ enum SyntheticAudio {
             av_packet_rescale_ts(packet.pointer, sourceVideo.pointee.time_base, video.pointee.time_base)
             try check(av_interleaved_write_frame(output, packet.pointer), "write video")
         }
-        let tone = try PCMSource(channels: 6)
-        var first = 0
-        while first < seconds * rate {
-            let chunk = try tone.packet(first: first, samples: 1024)
-            defer { withExtendedLifetime(chunk) {} }
-            let base = AVRational(num: 1, den: Int32(rate))
-            chunk.pointer.pointee.pts = av_rescale_q(Int64(first), base, audio.pointee.time_base)
-            chunk.pointer.pointee.dts = chunk.pointer.pointee.pts
-            chunk.pointer.pointee.duration = av_rescale_q(1024, base, audio.pointee.time_base)
-            chunk.pointer.pointee.stream_index = audio.pointee.index
-            try check(av_interleaved_write_frame(output, chunk.pointer), "write audio")
-            first += 1024
+        func write(_ packets: [FFPacket]) throws {
+            for owner in packets {
+                av_packet_rescale_ts(owner.pointer, AVRational(num: 1, den: Int32(rate)), audio.pointee.time_base)
+                owner.pointer.pointee.stream_index = audio.pointee.index
+                try check(av_interleaved_write_frame(output, owner.pointer), "write audio")
+            }
         }
+        for first in stride(from: 0, to: seconds * rate, by: 1024) {
+            if let dolby {
+                try write(try tone.feed(dolby, first: first, samples: 1024))
+            } else {
+                try write([try tone.packet(first: first, samples: 1024)])
+            }
+        }
+        if let dolby { try write(try dolby.process(nil)) }
         try check(av_write_trailer(output), "write trailer")
     }
 }

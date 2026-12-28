@@ -34,6 +34,23 @@ struct AudioPlanTests {
         #expect(AudioPlan.decide([stream(0, "ac3")], policy: policy, forceReencode: true)?.copiedCodec == nil)
     }
 
+    @Test func shortDolbyFramesAreNotCopied() {
+        for (blocks, action) in [(nil, AudioPlan.Action.copy), (6, .copy), (3, .reencode(channels: 6, bitRate: 384_000)),
+                                 (2, .reencode(channels: 6, bitRate: 384_000)), (1, .reencode(channels: 6, bitRate: 384_000))] {
+            var facts = stream(0, "eac3", channels: 6)
+            facts.dolbyBlocks = blocks
+            #expect(AudioPlan.decide([facts], policy: AudioPolicy())?.action == action)
+        }
+        // The first bytes of a 5.1 frame at 1,536 kbit/s (three blocks), then at 640 (six); AC-3 and noise are neither.
+        func blocks(_ bytes: [UInt8]) -> Int? { bytes.withUnsafeBufferPointer(AudioStreamFacts.dolbyBlocks) }
+        #expect(blocks([0x0B, 0x77, 0x05, 0xFF, 0x2F, 0x87]) == 3)
+        #expect(blocks([0x0B, 0x77, 0x04, 0xFF, 0x3F, 0x87]) == 6)
+        #expect(blocks([0x0B, 0x77, 0x04, 0xFF, 0xFF, 0x87]) == 6)
+        #expect(blocks([0x0B, 0x77, 0x04, 0xFF, 0x2F, 0x40]) == nil)
+        #expect(blocks([0x00, 0x00, 0x01, 0xFF, 0x2F, 0x87]) == nil)
+        #expect(blocks([0x0B, 0x77]) == nil)
+    }
+
     @Test func surroundThatCannotBeCopiedBecomesEAC3WhenAsked() throws {
         var policy = AudioPolicy()
         // Off by default: AAC, as before.

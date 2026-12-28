@@ -97,7 +97,12 @@ session.stop()
   through `eac3_core`), FLAC and ALAC up to stereo, 96 kHz and 24 bits.
   Everything else is decoded, mixed down to 5.1(side) or stereo and encoded to
   AAC (192 kbit/s stereo, 384 kbit/s 5.1, `aac_at` where available). AC-3 and
-  E-AC-3 copies use `delay_moov`. A copy that breaks the muxer before the first
+  E-AC-3 copies use `delay_moov`. E-AC-3 in frames of fewer than six blocks
+  (5.1 above 1,024 kbit/s, seen at 1,536) is re-encoded too: an MP4 sample is
+  six blocks, the muxer joins short frames to fill it, and Apple's decoder
+  refuses the result with `!dat` (560226676, "Cannot Decode"). The first packet
+  tells. File transcodes (`TranscodeRules`) go by codec alone and still copy it.
+  A copy that breaks the muxer before the first
   segment is retried once as a re-encode.
 - **Subtitles.** Source subtitle streams are read alongside, never muxed. Text
   (SRT, ASS, WebVTT, mov_text) becomes WebVTT renditions of the multivariant
