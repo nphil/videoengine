@@ -741,6 +741,12 @@ error log, `timeControlStatus` with `reasonForWaitingToPlay`, and how many
 - No permanent `AVPlayerItemVideoOutput`: attach one only for a feature that
   needs pixels and remove it on pause, in the background and from `fair` heat.
   A 32BGRA output at 4K copies about 33 MB per frame, 1 GB/s at 30 fps.
+- Give the `AVPlayerItem` of a remux 3 s of `preferredForwardBufferDuration`
+  until it plays, and `RemuxSession.recommendedForwardBufferDuration` from then
+  on. With every listed segment loaded and the goal above that, AVPlayer waits
+  for its next read of the playlist: opened 2.8 s before the end of a 10 s
+  segment with two listed, it began after 10.9 s with the 15 s goal and after
+  0.07 s with 3 s.
 - Choose the route (direct play, remux, server transcode) from the probe, the
   decode verdict and the snapshot: an HDR or Dolby Vision source on a display
   that is not HDR-eligible goes to the server.
