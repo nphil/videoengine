@@ -30,6 +30,13 @@ struct FragmentIndexTests {
         index.seal(endOffset: 12000, duration: 2)
         let ended = try #require(index.playlist()).split(separator: "\n").map(String.init)
         #expect(Array(ended.suffix(4)) == ["#EXTINF:1.500,", "#EXT-X-BYTERANGE:4000@5000", "media.mp4", "#EXT-X-ENDLIST"])
+
+        // Between the bytes and the time they play at: the last segment starts at 5000, whole segments before it.
+        let start = index.sealedDuration - 1.5
+        #expect(index.offset(at: start) == 5_000 && index.offset(at: start - 0.01) < 5_000)
+        #expect(index.offset(at: 1_000) == 9_000)
+        #expect(index.time(from: 5_000) == start && index.time(from: 4_999) == start)
+        #expect(index.time(from: 5_001) == index.sealedDuration)
         #expect(index.segmentCount == 2)
     }
 

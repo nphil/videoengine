@@ -9,7 +9,7 @@ public enum LoopbackError: Error, Sendable, Equatable {
     case timedOut
 }
 
-/// A loopback-only HTTP/1.1 server (127.0.0.1, OS-assigned port) that serves HLS to AVPlayer from files
+/// A loopback-only HTTP/1.1 server (127.0.0.1, OS-assigned port) that serves HLS to AVPlayer from a stream
 /// the app is still producing.
 ///
 /// A playlist lists only byte ranges that are already written, so media requests are normally answered
@@ -384,9 +384,8 @@ public final class LoopbackServer: Sendable {
         switch content {
         case .playlist(let produce)?:
             servePlaylist(request, produce: produce)
-        case .growingFile(let url, let availableBytes, let isComplete, let contentType)?:
-            serveGrowingFile(request, url: url, availableBytes: availableBytes, isComplete: isComplete,
-                             contentType: contentType)
+        case .growing(let store, let isComplete, let contentType)?:
+            serveGrowing(request, store: store, isComplete: isComplete, contentType: contentType)
         case .data(let body, let contentType)?:
             serveData(request, body: body, contentType: contentType)
         case .generated(let make)?:
@@ -423,8 +422,8 @@ public final class LoopbackServer: Sendable {
         }
     }
 
-    private func serveGrowingFile(_ request: Request, url: URL, availableBytes: @escaping @Sendable () -> Int64,
-                                  isComplete: @escaping @Sendable () -> Bool, contentType: String) {
+    private func serveGrowing(_ request: Request, store: StreamStore, isComplete: @escaping @Sendable () -> Bool,
+                              contentType: String) {
         var parsed = ByteRangeRequest.bounded(start: 0, end: nil)
         if let value = request.range {
             guard let range = ByteRangeRequest(header: value) else {
@@ -439,21 +438,21 @@ public final class LoopbackServer: Sendable {
         whenReady({ () -> Bool? in
             if isComplete() { return true }
             switch wanted {
-            case .bounded(let start, let end): return availableBytes() > (end ?? start) ? true : nil
+            case .bounded(let start, let end): return store.end > (end ?? start) ? true : nil
             case .suffix: return nil
             }
         }) { _ in
             // Completion first: a producer records its final size before it reports completion.
             let complete = isComplete()
-            let available = availableBytes()
+            let available = store.end
             guard let range = wanted.resolve(available: available, complete: complete) else {
                 self.reply(request, status: 416,
                            headers: complete ? [("Content-Range", "bytes */\(available)")] : [],
                            note: "available:\(available)")
                 return
             }
-            guard let data = Self.read(url, range), !data.isEmpty else {
-                self.reply(request, status: 500, note: "read:\(range.lowerBound)-\(range.upperBound)")
+            guard let data = store.read(range) else {
+                self.reply(request, status: 503, note: "released:\(store.heldFrom)")
                 return
             }
             let total = complete ? "\(available)" : "*"
@@ -550,6 +549,10 @@ public final class LoopbackServer: Sendable {
 
     private func reply(_ request: Request, status: Int, headers: [(String, String)] = [],
                        body: Data = Data(), note: String? = nil) {
+        reply(request, status: status, headers: headers, body: body.withUnsafeBytes { DispatchData(bytes: $0) }, note: note)
+    }
+
+    private func reply(_ request: Request, status: Int, headers: [(String, String)], body: DispatchData, note: String? = nil) {
         let now = DispatchTime.now()
         state.withLockUnchecked { state -> Void in
             guard var entry = state.pending[request.id] else { return }
@@ -564,7 +567,7 @@ public final class LoopbackServer: Sendable {
         var head = "HTTP/1.1 \(status) \(Self.reason(status))\r\n"
         for (name, value) in headers { head += "\(name): \(value)\r\n" }
         head += "Content-Length: \(body.count)\r\nConnection: close\r\n\r\n"
-        var message = Data(head.utf8)
+        var message = Data(head.utf8).withUnsafeBytes { DispatchData(bytes: $0) }
         if !request.headOnly { message.append(body) }
         let connection = request.connection
         let id = request.id
@@ -720,7 +723,7 @@ public final class LoopbackServer: Sendable {
     private static func kind(of content: LoopbackRoute.Content) -> String {
         switch content {
         case .playlist: "playlist"
-        case .growingFile: "media"
+        case .growing: "media"
         case .data: "data"
         case .generated: "generated"
         }
@@ -757,17 +760,6 @@ public final class LoopbackServer: Sendable {
         var used = 0
         for descriptor in 0..<min(limit, 8192) where fcntl(Int32(descriptor), F_GETFD) != -1 { used += 1 }
         return (used, limit)
-    }
-
-    private static func read(_ url: URL, _ range: ClosedRange<Int64>) -> Data? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? handle.close() }
-        do {
-            try handle.seek(toOffset: UInt64(range.lowerBound))
-            return try handle.read(upToCount: Int(range.upperBound - range.lowerBound + 1))
-        } catch {
-            return nil
-        }
     }
 
     private static func reason(_ status: Int) -> String {

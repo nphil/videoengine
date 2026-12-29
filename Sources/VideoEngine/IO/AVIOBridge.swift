@@ -1,6 +1,7 @@
 import Foundation
 import Libavformat
 import Libavutil
+import LoopbackHLS
 import os
 
 /// Stop flag and stall deadline of one FFmpeg run. FFmpeg polls `shouldInterrupt` from the worker thread
@@ -142,43 +143,37 @@ final class DemuxInput {
 
 /// What the output callback reaches through `opaque`. Confined to the worker thread.
 private final class OutputContext {
-    let descriptor: Int32
-    let didWrite: (UnsafeRawBufferPointer, Int64) -> Void
-    var written: Int64 = 0
+    let store: StreamStore
+    let didWrite: (UnsafeRawBufferPointer) -> Void
 
-    init(descriptor: Int32, didWrite: @escaping (UnsafeRawBufferPointer, Int64) -> Void) {
-        self.descriptor = descriptor
+    init(store: StreamStore, didWrite: @escaping (UnsafeRawBufferPointer) -> Void) {
+        self.store = store
         self.didWrite = didWrite
     }
 }
 
-/// A muxer writing into a file through a custom AVIOContext. After each write reaches the file it reports
-/// the bytes written and the running total. The file is created or truncated. Confined to the worker
-/// thread that created it.
+/// A muxer writing into a `StreamStore` through a custom AVIOContext. After each write it reports the bytes
+/// added. Confined to the worker thread that created it.
 final class MuxOutput {
     let context: UnsafeMutablePointer<AVFormatContext>
     private let avio: UnsafeMutablePointer<AVIOContext>
     private let opaque: Unmanaged<OutputContext>
     private var isOpen = true
 
-    init(formatName: String, fileURL: URL, bufferSize: Int, didWrite: @escaping (UnsafeRawBufferPointer, Int64) -> Void) throws {
-        let descriptor = open(fileURL.path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600)
-        guard descriptor >= 0 else { throw VideoEngineError.writeFailed(code: -errno) }
+    init(formatName: String, store: StreamStore, bufferSize: Int, didWrite: @escaping (UnsafeRawBufferPointer) -> Void) throws {
         var format: UnsafeMutablePointer<AVFormatContext>?
         let result = avformat_alloc_output_context2(&format, nil, formatName, nil)
         guard result >= 0, let format else {
-            Darwin.close(descriptor)
             throw VideoEngineError.ffmpeg(code: result, message: FF.errorString(result))
         }
         let buffer = av_malloc(bufferSize)
-        let opaque = Unmanaged.passRetained(OutputContext(descriptor: descriptor, didWrite: didWrite))
+        let opaque = Unmanaged.passRetained(OutputContext(store: store, didWrite: didWrite))
         guard let buffer, let avio = avio_alloc_context(
             buffer.assumingMemoryBound(to: UInt8.self), Int32(bufferSize), 1, opaque.toOpaque(),
             nil, writePacket, nil   // fragmented MP4 only appends, so the output needs no seek callback
         ) else {
             av_free(buffer)
             avformat_free_context(format)
-            Darwin.close(descriptor)
             opaque.release()
             throw VideoEngineError.outOfMemory
         }
@@ -196,7 +191,6 @@ final class MuxOutput {
         isOpen = false
         avformat_free_context(context)
         freeAVIO(avio)
-        Darwin.close(opaque.takeUnretainedValue().descriptor)
         opaque.release()
     }
 }
@@ -259,16 +253,9 @@ private func interruptCallback(_ opaque: UnsafeMutableRawPointer?) -> Int32 {
 private func writePacket(_ opaque: UnsafeMutableRawPointer?, _ buffer: UnsafePointer<UInt8>?, _ size: Int32) -> Int32 {
     guard let opaque, let buffer else { return FF.einval }
     let output = Unmanaged<OutputContext>.fromOpaque(opaque).takeUnretainedValue()
-    var done = 0
-    while done < Int(size) {
-        let count = write(output.descriptor, buffer + done, Int(size) - done)
-        if count < 0 {
-            if errno == EINTR { continue }
-            return -errno
-        }
-        done += count
-    }
-    output.written += Int64(done)
-    output.didWrite(UnsafeRawBufferPointer(start: buffer, count: done), output.written)
-    return Int32(done)
+    let bytes = UnsafeRawBufferPointer(start: buffer, count: Int(size))
+    let failure = output.store.append(bytes)
+    guard failure == 0 else { return -failure }
+    output.didWrite(bytes)
+    return size
 }

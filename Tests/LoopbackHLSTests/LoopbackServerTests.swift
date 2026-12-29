@@ -32,6 +32,22 @@ struct LoopbackServerTests {
         #expect(past.headers["content-range"] == "bytes */1000")
     }
 
+    @Test func releasedBytesAreRefusedAndNoted() async throws {
+        let file = try GrowingFile(Pattern.bytes(5_000), available: 5_000)
+        let server = LoopbackServer(routes: [file.route("/media.mp4")], waitTimeout: 0.1)
+        let base = try await server.start()
+        defer { server.stop() }
+        file.store.release(before: 3_000, keeping: 0)
+
+        let held = try await RawHTTP.get(base, "/media.mp4", range: "bytes=3000-4999")
+        #expect(held.status == 206)
+        #expect(held.body == file.bytes[3_000...])
+        #expect(!file.store.hasMissed)
+        let released = try await RawHTTP.get(base, "/media.mp4", range: "bytes=2000-3999")
+        #expect(released.status == 503)
+        #expect(file.store.hasMissed)
+    }
+
     @Test func waitingRequestWakesWhenContentChanges() async throws {
         let file = try GrowingFile(Self.bytes, available: 500)
         // Only a missed wake should time out, not a CI simulator that freezes

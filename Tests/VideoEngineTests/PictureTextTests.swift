@@ -329,7 +329,7 @@ struct PictureTextTests {
     }
 
     private static func run(_ subtitles: [RemuxSubtitle]) -> RemuxRun {
-        let run = RemuxRun(fileURL: URL(fileURLWithPath: "/dev/null"), startTime: 0, openTimeout: 30, logger: .silent)
+        let run = RemuxRun(store: StreamStore(memoryLimit: 0, spillFile: URL(fileURLWithPath: "/dev/null")), startTime: 0, openTimeout: 30, logger: .silent)
         run.setSubtitles(subtitles)
         run.headerWritten(HLSVariant(uri: "index.m3u8", bandwidth: 1_000_000))
         return run

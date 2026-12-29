@@ -72,9 +72,32 @@ for await event in session.events { … }            // opened, headerWritten, t
 session.updatePlayhead(item.currentTime().seconds)   // paces production
 session.setPlayerWaiting(player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
 let seekURL = try await session.seek(to: target)     // a new run; replace the item
+session.rest()                                       // left paused for long: frees the output (v3.3.0+)
 session.stop()
 ```
 
+- **Output in memory (v3.3.0+).** The output is held in blocks of 4 MB
+  (`StreamStore`), in memory up to `memoryBytes`: by default a quarter of what
+  the system still allows the app, 64 MB to 1 GB. Blocks past that go to one
+  file in `tempDirectory` whose places are used again; it loses its name as it
+  is opened, so it goes with the process. A film passes through without being
+  stored: what lies 20 s or more behind the playhead is released, oldest first,
+  as soon as more than 320 MB are held (the limit, when that is lower). The
+  first block stays, as it holds the init segment. While the system is short of
+  memory the limit is 96 MB. `RemuxProgress` reports `heldFromSeconds`,
+  `memoryBytes`, `diskBytes` and `spilledBytes`.
+- **Going back.** The playlist lists every segment to the end, released ones
+  too. AVPlayer has some 35 s behind the playhead itself; for what is older and
+  gone it asks again and again for 30 s, then gives the seek up and pauses where
+  it was (macOS 26, 2026-12-28; 404 and 503 alike). `seekReusing(to:)` starts a
+  new run for a target before `heldFromSeconds`; an app that seeks the item
+  itself must compare first. A seek it does not make (Picture in Picture's own
+  skip) shows as `wantsReleased`: call `seek(to:)`.
+- **Rest.** A paused item must see its playlist grow, so a pause costs data
+  and memory for as long as it lasts (see Pacing). `rest()` ends production,
+  closes the playlist and frees the output, while the item keeps its picture.
+  It plays on only from a new run, so an app that finds `isResting` calls
+  `seek(to:)` its position.
 - **Timeline.** Each run's output starts at its origin, the first copied
   timestamp minus the container start time, reported as `.timeline(origin:)`
   and `timelineOrigin`. A position `t` on the item is movie time `t + origin`:
@@ -147,25 +170,27 @@ session.stop()
   github.com/superuser404notfound/AetherEngine); no code taken.
 - **Pacing.** For sources above `paceMinSourceBytes`, production runs up to
   `paceLeadSeconds` ahead of the playhead (twice that from 100 ms to the
-  first byte, or with less than twice the media's rate to spare), then keeps
-  step with the playhead or the clock, whichever has moved further, one
-  target duration ahead, instead of waiting for the playhead to catch up:
-  AVPlayer stops loading the listed segments of a live playlist that has not
-  grown for 1.5 target durations, and fails a paused item about 45 s later
-  (-12888), so a playlist held still starves it. Paused, production goes on
-  at real time, at most the pause's length ahead. A playhead that moves back
-  starts the step again from there, and production runs on while
-  `setPlayerWaiting(true)` says the player waits for data. The remux thread
-  runs at user-initiated until a segment is listed and 8 s are ready, then at
-  utility.
+  first byte, or with less than twice the media's rate to spare; elsewhere less
+  for a film whose window would not fit in memory, but 55 s at least), and on
+  while `setPlayerWaiting(true)` says the player waits for data. Further ahead
+  than that, after a pause or a move back, it adds one segment whenever the
+  playlist has stood still for a target duration, or for 25 s while the playhead
+  stands. AVPlayer gives up for good on a playlist that has not grown for some
+  49 s, playing or paused: it plays what it has loaded and waits, or fails the
+  item (-12888). A changing comment or `EXT-X-DATERANGE` does not count as
+  growth (measured on macOS 27, 2026-12-28); a segment every 41 s does (macOS
+  26). A segment is shorter than the time between two, so the lead comes back to
+  its length. The remux thread runs at user-initiated until a segment is listed
+  and 8 s are ready, then at utility.
 - **Suspension.** iOS takes a suspended app's listening socket away, and the
   loopback listener fails when the app runs again (a paused Picture in
   Picture is suspended). `LoopbackServer` then listens on the same port again,
   so the URLs AVPlayer holds keep working: at once, then after growing pauses
   (0.2 s longer each time, at most 2 s), 40 attempts in about 70 s. If it gives
   up, the log says so and `loop-state` shows `listener=dead` (see Diagnostics).
-- `RemuxSession.sweepStaleFiles(in:prefixes:)` removes temp files a killed
-  process left behind; call it at launch.
+- `RemuxSession.sweepStaleFiles(in:prefixes:)` removes the temp files that
+  versions before v3.3.0 left behind when their process was killed, a whole film
+  each; call it at launch.
 
 ### Seek back without a restart (v2.2.0+)
 
@@ -183,18 +208,19 @@ if seek.reused {
 }
 ```
 
-- **When it reuses.** The run is alive (not stopped, not failed), its origin is
-  known, and `0 <= target - origin < sealed duration`, the sum of the segment
-  durations in the playlist (`FragmentIndex.sealedDuration`). Nothing is
-  downloaded or muxed again. A run that has finished counts too: its whole
-  playlist is sealed.
+- **When it reuses.** The run is alive (not stopped, failed or at rest), its
+  origin is known, and `heldFromSeconds <= target - origin < sealed duration`,
+  the sum of the segment durations in the playlist
+  (`FragmentIndex.sealedDuration`). Nothing is downloaded or muxed again. A run
+  that has finished counts too: its whole playlist is sealed.
 - **Otherwise** it is `seek(to:)`: a target before the run's start (an earlier
-  keyframe was never read), past what is sealed, or after a failed run. A
+  keyframe was never read) or before what is still held, past what is sealed, or
+  after a failed run. A
   target a few seconds past the sealed edge starts a new run rather than
   waiting for the old one.
 - **Pacing.** `seekReusing` moves the run's playhead to `itemTime` at once, and
-  the pace gate follows a playhead that moves back, so production does not wait
-  for it. Keep calling `updatePlayhead`.
+  the playlist goes on growing however far that lies behind. Keep calling
+  `updatePlayhead`.
 - **Limits.** Audio and subtitle choices are fixed per session by `options`, so
   every run matches them; an app that changes the audio stream starts a new
   session. No keyframe or sample-accurate seek: AVPlayer lands inside the
@@ -669,7 +695,8 @@ stretched by the ratio. No third-party shader source is used, so there are no li
 - `EngineLogger` carries engine events to the app's log; `.silent` drops them.
 - `EngineDiagnostics.report()` returns the recent measured lines for a support
   screen or bug report: `perf-remux` (start-up stages per run), `perf-run`
-  (bytes, segments, lead, free memory, thermal state per run), `hw-id` to
+  (bytes, segments, lead, memory limit, bytes that went to disk, free memory,
+  thermal state per run), `hw-id` to
   `hw-eng` (first snapshot), `hw-state` (on change) and `hw-probe` (per probe),
   then the loopback server's `loop-req` and `loop-state` lines, described below.
 - The enhancer's `enhance-*` lines are listed under Enhance picture.
@@ -693,14 +720,14 @@ its connection closed first.
 | Field | Meaning |
 |-------|---------|
 | `id`, `conn` | request number and connection number (one request per connection) |
-| `kind` | `playlist`, `media` (the growing file), `data`, `generated`, or `none` (no such path: 404) |
+| `kind` | `playlist`, `media` (the growing stream), `data`, `generated`, or `none` (no such path: 404) |
 | `path`, `range` | the path and the `Range` header, `-` when there is none |
 | `status` | the status sent, or `pending` when the connection closed before any was sent |
 | `stage` | only on a request still open: `waiting` (for bytes the run has not written) or `sending` (reply queued, the client is not reading) |
 | `bytes`, `ms`, `ready_ms` | body bytes; request to end; request to the moment the reply was ready |
 | `conns` | connections open when it ended |
 | `sent` | `ok`, `failed:<error>` (the send failed) or `aborted:<error>` (the client closed first), such as `posix-ECONNRESET` |
-| `detail` | playlist: `segs:<listed>,end:<0 or 1>`; 416: `available:<bytes>`; 500: `read:<first>-<last>`; also `not-ready` (503), `bad-range` |
+| `detail` | playlist: `segs:<listed>,end:<0 or 1>`; 416: `available:<bytes>`; also (503) `released:<bytes held from>` and `not-ready`, `bad-range` |
 
 A request still open after 5 s is written again, with its `stage`, every 5 s up to
 six times, and the first time also as a `loop-state` line with `event=request-slow`.
@@ -724,8 +751,8 @@ Reading them after a stall, when the buffer drains and nothing is reported:
      answered it. For a finished run that is a server defect.
    - `stage=sending`, or `sent=failed:` or `sent=aborted:`: the client stopped
      reading or left.
-   - `status=500`, `503` or `416`: the server refused it, and `detail` says
-     why. `read:` with `fds` near `fd_limit` means no free file descriptors.
+   - `status=503` or `416`: the server refused it, and `detail` says why.
+     `released:` means the player went back to what the run no longer holds.
 2. In `loop-state`, a `listener` other than `ready`, or `since_accept_ms`
    growing while the player is trying, means the player could not connect.
 3. A `first-request client=` that is not AVFoundation's loader names something

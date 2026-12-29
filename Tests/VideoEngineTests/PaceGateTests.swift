@@ -1,45 +1,32 @@
 import Testing
 @testable import VideoEngine
 
-/// Pacing against a model of AVPlayer on the remux's live playlist: it reloads the playlist every half
-/// target duration, loads listed segments at four times real time up to 60 s ahead, and stops loading once
-/// the playlist has gone 1.5 target durations without changing, until it changes again (field log,
-/// 2026-11-08: it played the 57 s it had and waited at 774.5 s while later segments were listed). Paused, it
-/// fails the item at the sixth reload past that (field log, 2026-11-20: -12888 six times, then Playback
-/// Stopped, 46 and 50 s after the pause).
+/// Pacing against a model of AVPlayer on the remux's live playlist: it loads listed segments at four times real time up to
+/// 60 s ahead, reads the playlist again a target duration after it grew and every half one while it does not, and gives up
+/// on it for good once it has stood still for four target durations (with one of 11 s it took 49 s on macOS 27, 2026-12-28,
+/// and on iOS a paused item failed 46 and 50 s after the pause, field log, 2026-11-20).
 struct PaceGateTests {
     private struct Player {
         static let target: Double = 10
         var playhead = 0.0
         /// End of the buffered media from the playhead on.
         var loaded = 0.0
-        /// End of the segments in the player's copy of the playlist, and when that copy last changed.
+        /// End of the segments in the player's copy of the playlist, and when it found the last of them.
         var listed = 0.0
-        var changed = 0.0
-        var nextReload = 0.0
+        var grew = 0.0
+        var nextRead = 0.0
         var playing = true
-        /// Reloads in a row that found the playlist unchanged for over 1.5 target durations.
-        var staleReloads = 0
-        var failed = false
+        var gaveUp = false
 
         var waiting: Bool { playing && loaded - playhead < 0.05 }
 
         mutating func step(now: Double, dt: Double, served: Double) {
-            guard !failed else { return }
-            if now >= nextReload {
-                if served != listed {
-                    listed = served
-                    changed = now
-                    staleReloads = 0
-                } else if now - changed > 1.5 * Self.target {
-                    staleReloads += 1
-                    if !playing && staleReloads >= 6 { failed = true }
-                }
-                nextReload = now + Self.target / 2
+            if !gaveUp, now >= nextRead {
+                nextRead = now + (served == listed ? Self.target / 2 : Self.target)
+                if served != listed { (listed, grew) = (served, now) }
+                gaveUp = now - grew > 4 * Self.target
             }
-            if now - changed <= 1.5 * Self.target, loaded < listed {
-                loaded = min(listed, loaded + 4 * dt, playhead + 60)
-            }
+            if !gaveUp, loaded < listed { loaded = min(listed, loaded + 4 * dt, playhead + 60) }
             if playing { playhead = min(loaded, playhead + dt) }
         }
 
@@ -49,30 +36,40 @@ struct PaceGateTests {
         }
     }
 
-    /// The remux reading at eight times real time while allowed; a segment is listed once the keyframe
-    /// after it, 4 s on, is read.
+    private typealias Rule = (_ produced: Double, _ playhead: Double, _ waiting: Bool, _ segments: Int, _ now: Double) -> Bool
+
+    /// The remux reading at eight times real time while allowed. A segment runs from one keyframe to the next, whose
+    /// packet ends it.
     private struct Simulation {
-        var allows: (_ produced: Double, _ playhead: Double, _ waiting: Bool, _ now: Double) -> Bool
-        var reportsWaiting: Bool
+        let segment: Double
+        var reportsWaiting = false
+        let allows: Rule
         var player = Player()
         var produced = 0.0
         var now = 0.0
-        /// Longest time the player has waited for data since `resetWaits()`.
+        /// Longest times the player waited for data and the playlist stood still since `resetTimes()`.
         var longestWait = 0.0
+        var longestStill = 0.0
         private var waitingSince: Double?
+        private var grownAt = 0.0
 
-        init(reportsWaiting: Bool, allows: @escaping (Double, Double, Bool, Double) -> Bool) {
+        var segments: Int { Int(produced / segment) }
+        var ahead: Double { produced - player.playhead }
+
+        init(segment: Double, reportsWaiting: Bool = false, allows: @escaping Rule) {
+            self.segment = segment
             self.reportsWaiting = reportsWaiting
             self.allows = allows
         }
 
-        var served: Double { (produced / 4).rounded(.down) * 4 }
-
         mutating func run(for seconds: Double) {
             let dt = 0.1
             for _ in 0..<Int((seconds / dt).rounded()) {
-                if allows(produced, player.playhead, reportsWaiting && player.waiting, now) { produced += 8 * dt }
-                player.step(now: now, dt: dt, served: served)
+                let before = segments
+                if allows(produced, player.playhead, reportsWaiting && player.waiting, before, now) { produced += 8 * dt }
+                if segments != before { grownAt = now }
+                longestStill = max(longestStill, now - grownAt)
+                player.step(now: now, dt: dt, served: Double(segments) * segment)
                 now += dt
                 if player.waiting {
                     let since = waitingSince ?? now
@@ -84,47 +81,44 @@ struct PaceGateTests {
             }
         }
 
-        mutating func resetWaits() {
+        mutating func resetTimes() {
             longestWait = 0
+            longestStill = 0
             waitingSince = nil
         }
     }
 
-    /// `clock: false` holds the gate's clock still: production keeps step with the playhead alone.
-    private static func gated(clock: Bool = true) -> (Double, Double, Bool, Double) -> Bool {
-        var gate = PaceGate(lead: 75, headroom: Player.target)
-        return { gate.allows(produced: $0, playhead: $1, playerWaiting: $2, now: clock ? $3 : 0) }
+    private static func gated() -> Rule {
+        var gate = PaceGate(lead: 75, targetDuration: Player.target)
+        return { gate.allows(produced: $0, playhead: $1, playerWaiting: $2, segments: $3, now: $4) }
     }
 
+    /// The keyframe distances of a Blu-ray, of streaming video and of an encode at its longest.
+    private static let segments = [1.0, 4, 10]
+
     /// The field case, with only the playhead reported by the consumer.
-    @Test func backwardSeekWithinTheRunKeepsPlaying() {
-        var paced = Simulation(reportsWaiting: false, allows: Self.gated())
+    @Test(arguments: segments) func backwardSeekWithinTheRunKeepsPlaying(segment: Double) {
+        var paced = Simulation(segment: segment, allows: Self.gated())
         paced.run(for: 300)
         let target = paced.player.playhead - 100
         paced.player.seek(to: target)
-        paced.resetWaits()
+        paced.resetTimes()
         paced.run(for: 600)
-        print("pace: after a 100 s backward seek, longest wait \(paced.longestWait) s, played \(paced.player.playhead - target) s of 600")
         #expect(paced.longestWait < 2)
+        #expect(paced.longestStill < 12)
         #expect(paced.player.playhead - target > 595)
-
-        // The rule it replaces: wait while more than the lead ahead of the playhead.
-        var old = Simulation(reportsWaiting: false) { produced, playhead, _, _ in produced - playhead <= 75 }
-        old.run(for: 300)
-        old.player.seek(to: old.player.playhead - 100)
-        old.resetWaits()
-        old.run(for: 600)
-        #expect(old.longestWait > 500)
+        // Of the 100 s it was too far ahead then, the longest segments leave the most.
+        #expect(paced.ahead < (segment == 10 ? 125 : 75 + segment + 1))
     }
 
     /// Seeking back again and again, as a scrubbing viewer does, never leaves production waiting for a
     /// playhead that is far behind what it has produced.
-    @Test func repeatedBackwardSeeksKeepPlaying() {
-        var sim = Simulation(reportsWaiting: false, allows: Self.gated())
+    @Test(arguments: segments) func repeatedBackwardSeeksKeepPlaying(segment: Double) {
+        var sim = Simulation(segment: segment, allows: Self.gated())
         sim.run(for: 400)
         for step in [90.0, 40.0, 150.0] {
             sim.player.seek(to: max(0, sim.player.playhead - step))
-            sim.resetWaits()
+            sim.resetTimes()
             let from = sim.player.playhead
             sim.run(for: 120)
             #expect(sim.longestWait < 2)
@@ -134,35 +128,52 @@ struct PaceGateTests {
 
     /// Paused in Picture in Picture by an audio interruption (field log, 2026-11-20), then resumed with the
     /// buffer dropped.
-    @Test func aLongPauseKeepsTheItemAliveAndResumesPlaying() {
-        var sim = Simulation(reportsWaiting: true, allows: Self.gated())
+    @Test(arguments: segments) func aLongPauseKeepsTheItemAliveAndResumesPlaying(segment: Double) {
+        var sim = Simulation(segment: segment, reportsWaiting: true, allows: Self.gated())
         sim.run(for: 200)
         sim.player.playing = false
+        sim.resetTimes()
         sim.run(for: 600)
-        print("pace: paused 600 s, produced \(sim.produced - sim.player.playhead) s ahead")
-        #expect(!sim.player.failed)
-        // At real time, no faster: over a pause, no more than the pause's length is downloaded ahead.
-        #expect(sim.produced - sim.player.playhead <= 75 + 600 + Player.target + 1)
+        #expect(!sim.player.gaveUp)
+        #expect(sim.longestStill < 28)
+        // One segment for each 25 s, one under way and one as it began.
+        #expect(sim.ahead <= 75 + (600 / PaceGate.pausedStill + 2) * segment)
         sim.player.loaded = sim.player.playhead
         sim.player.playing = true
         let resumedAt = sim.player.playhead
-        sim.resetWaits()
+        sim.resetTimes()
         sim.run(for: 120)
-        print("pace: resumed with no buffer, longest wait \(sim.longestWait) s")
-        #expect(sim.longestWait < 6)
-        #expect(sim.player.playhead - resumedAt > 110)
-
-        // Keeping step with the playhead alone holds the playlist still, and the paused item fails.
-        var playheadOnly = Simulation(reportsWaiting: true, allows: Self.gated(clock: false))
-        playheadOnly.run(for: 200)
-        playheadOnly.player.playing = false
-        playheadOnly.run(for: 60)
-        #expect(playheadOnly.player.failed)
+        #expect(sim.longestWait < 2)
+        #expect(sim.player.playhead - resumedAt > 115)
     }
 
-    @Test func leadDoublesOverAFarOrNarrowLink() {
-        #expect(PaceGate.lead(base: 75, latency: 0.01, bytesPerSecond: 10e6, mediaBytesPerSecond: 1.4e6) == 75)
-        #expect(PaceGate.lead(base: 75, latency: 0.12, bytesPerSecond: 10e6, mediaBytesPerSecond: 1.4e6) == 150)
-        #expect(PaceGate.lead(base: 75, latency: 0.01, bytesPerSecond: 2e6, mediaBytesPerSecond: 1.4e6) == 150)
+    /// What the gate is for: production that only waits for the playhead loses the player.
+    @Test func theLeadAloneStarvesThePlayer() {
+        let leadAlone: Rule = { produced, playhead, _, _, _ in produced - playhead <= 75 }
+        var back = Simulation(segment: 4, allows: leadAlone)
+        back.run(for: 300)
+        back.player.seek(to: back.player.playhead - 100)
+        back.resetTimes()
+        back.run(for: 600)
+        #expect(back.longestWait > 400)
+
+        var paused = Simulation(segment: 4, allows: leadAlone)
+        paused.run(for: 200)
+        paused.player.playing = false
+        paused.run(for: 60)
+        #expect(paused.player.gaveUp)
+    }
+
+    @Test func leadDoublesOverAFarOrNarrowLinkAndElsewhereFitsInMemory() {
+        func lead(latency: Double = 0.01, link: Double = 100e6, media: Double, memory: Int = 800_000_000) -> Double {
+            PaceGate.lead(base: 75, latency: latency, bytesPerSecond: link, mediaBytesPerSecond: media, memoryBytes: memory, reserve: 40)
+        }
+        #expect(lead(media: 1.4e6) == 75)
+        #expect(lead(latency: 0.12, media: 1.4e6) == 150)
+        #expect(lead(link: 2e6, media: 1.4e6) == 150)
+        // 100 s of an 80 Mbit/s film fit, the 40 behind and under way among them; of a faster one or in less, not even that.
+        #expect(lead(media: 8e6) == 60)
+        #expect(lead(media: 8e6, memory: 100_000_000) == 55)
+        #expect(lead(latency: 0.12, media: 8e6, memory: 100_000_000) == 150)
     }
 }

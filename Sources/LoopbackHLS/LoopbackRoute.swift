@@ -6,10 +6,9 @@ public struct LoopbackRoute: Sendable {
     public enum Content: Sendable {
         /// A playlist that may not exist yet. Requests wait for a non-nil value, then get 503.
         case playlist(@Sendable () -> String?)
-        /// Range reads of a file that is still being written. `availableBytes` is the producer's
-        /// verified write position; once `isComplete` is true a range past it is a real end of file.
-        case growingFile(URL, availableBytes: @Sendable () -> Int64, isComplete: @Sendable () -> Bool,
-                         contentType: String)
+        /// Range reads of a stream that is still being written. Once `isComplete` is true a range past its end
+        /// is a real end of file. Bytes the store has released are answered with 503.
+        case growing(StreamStore, isComplete: @Sendable () -> Bool, contentType: String)
         /// A fixed body.
         case data(Data, contentType: String)
         /// A body made for each request from its path, which may not exist yet. Requests wait for a

@@ -74,7 +74,8 @@ concurrency):
   opens a network URL itself.
 - `RemuxSession` plays what AVPlayer cannot open (Matroska, for instance): video
   is copied, without re-encoding, into a growing fragmented MP4 that
-  `LoopbackServer` serves as HLS on 127.0.0.1. From v2.0.0, audio AVPlayer
+  `LoopbackServer` serves as HLS on 127.0.0.1; it passes through memory rather
+  than being stored (v3.3.0). From v2.0.0, audio AVPlayer
   cannot play is re-encoded to AAC and text subtitles become WebVTT renditions.
 - `FileTranscoder` re-encodes a local file in one VideoToolbox pass;
   `ChunkedTranscoder` works in chunks of about 20 s and resumes where an

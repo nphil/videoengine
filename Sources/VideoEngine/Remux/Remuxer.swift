@@ -23,9 +23,18 @@ final class RemuxRun: Sendable {
         /// Start-up timings, reported once the first media playlist is served.
         var stages: [(String, String)] = []
         var startupReported = false
+        var resting = false
     }
 
-    let fileURL: URL
+    /// Seconds of output kept behind the playhead, so that going back a little needs no new run.
+    static let keptBehind: TimeInterval = 20
+    /// More than that is kept while everything held takes no more than this: minutes of a film at a usual rate.
+    private static let easyBytes = 320 << 20
+    /// The memory limit while the system is short of it.
+    private static let shortBytes = 96 << 20
+
+    let store: StreamStore
+    private let pressure: MemoryPressure
     /// Source time the run was asked to start at.
     let startTime: TimeInterval
     let control: RunControl
@@ -33,8 +42,15 @@ final class RemuxRun: Sendable {
     private let logger: EngineLogger
     private let state = OSAllocatedUnfairLock(initialState: State())
 
-    init(fileURL: URL, startTime: TimeInterval, openTimeout: TimeInterval, logger: EngineLogger) {
-        self.fileURL = fileURL
+    init(store: StreamStore, startTime: TimeInterval, openTimeout: TimeInterval, logger: EngineLogger) {
+        self.store = store
+        let usual = store.memoryLimit
+        pressure = MemoryPressure { isShort in
+            store.memoryLimit = isShort ? min(usual, Self.shortBytes) : usual
+            logger.event("remux-memory", [
+                ("short", String(isShort)), ("held_mb", String(store.usage.memoryBytes >> 20)),
+            ])
+        }
         self.startTime = startTime
         self.control = RunControl(timeout: openTimeout)
         self.logger = logger
@@ -43,10 +59,18 @@ final class RemuxRun: Sendable {
     var progress: RemuxProgress {
         let (progress, source, complete, index) = state.withLock { ($0.progress, $0.source, $0.complete, $0.index) }
         var current = progress
+        current.bytesWritten = store.end
         if let index {
             current.sealedSeconds = index.sealedDuration
             current.targetDuration = TimeInterval(index.targetDuration)
+            let heldFrom = store.heldFrom
+            if heldFrom > 0 { current.heldFromSeconds = index.time(from: heldFrom) }
         }
+        current.wantsReleased = store.hasMissed
+        let usage = store.usage
+        current.memoryBytes = usage.memoryBytes
+        current.diskBytes = usage.diskBytes
+        current.spilledBytes = usage.spilledBytes
         current.sourceBytesPerSecond = source?.bytesPerSecond
         current.sourceLatency = source?.latency
         current.isFetching = source?.isFetching ?? false
@@ -54,10 +78,10 @@ final class RemuxRun: Sendable {
         current.isFinished = complete
         return current
     }
-    var bytesWritten: Int64 { state.withLock { $0.progress.bytesWritten } }
     var isComplete: Bool { state.withLock { $0.complete } }
-    /// True once the run ended in an error: what it sealed is still on disk, but nothing more will come.
+    /// True once the run ended in an error: what it sealed is still there, but nothing more will come.
     var isFailed: Bool { state.withLock { $0.failed } }
+    var isResting: Bool { state.withLock { $0.resting } }
     var playhead: TimeInterval { state.withLock { $0.playhead } }
     var playerWaiting: Bool { state.withLock { $0.playerWaiting } }
     var sourceSize: Int64? { state.withLock { $0.sourceSize } }
@@ -141,7 +165,25 @@ final class RemuxRun: Sendable {
         state.withLock { $0.stages.append((name, value)) }
     }
 
-    func recordWrite(total: Int64) { state.withLock { $0.progress.bytesWritten = total } }
+    /// Lets go of what the viewer has left behind.
+    func releaseWatched() {
+        let (playhead, index) = state.withLock { ($0.playhead, $0.index) }
+        guard let index, playhead > Self.keptBehind else { return }
+        store.release(before: index.offset(at: playhead - Self.keptBehind), keeping: min(Self.easyBytes, store.memoryLimit))
+    }
+
+    /// Ends the run for good but leaves its playlist, now closed, for the item that still shows a picture of it.
+    func rest() {
+        state.withLock { $0.resting = true }
+        index?.finish()
+        stop()
+        store.close()
+    }
+
+    /// A quarter of what the system still allows the app, which is 0 where it sets no limit (the simulator).
+    static func memoryLimit(available: Int = os_proc_available_memory()) -> Int {
+        available > 0 ? min(max(available / 4, 64 << 20), 1 << 30) : 512 << 20
+    }
 
     func recordPacket(mediaSeconds: TimeInterval, packets: Int) {
         state.withLock {
@@ -152,7 +194,7 @@ final class RemuxRun: Sendable {
 
     func setPaced(_ paced: Bool) { state.withLock { $0.progress.isPaced = paced } }
 
-    /// Called after the trailer is on disk, so a reader that sees `isComplete` also sees the final size.
+    /// Called after the trailer is written, so a reader that sees `isComplete` also sees the final size.
     func markComplete() { state.withLock { $0.complete = true } }
 
     func markFailed() { state.withLock { $0.failed = true } }
@@ -187,6 +229,21 @@ final class RemuxRun: Sendable {
     }
 }
 
+/// Calls back when the system runs short of memory and when that is over, for as long as it lives.
+private final class MemoryPressure: @unchecked Sendable {
+    private let source = DispatchSource.makeMemoryPressureSource(eventMask: .all, queue: .global(qos: .utility))
+
+    init(_ handler: @escaping @Sendable (_ isShort: Bool) -> Void) {
+        source.setEventHandler { [weak source] in
+            guard let event = source?.data else { return }
+            handler(event != .normal)
+        }
+        source.activate()
+    }
+
+    deinit { source.cancel() }
+}
+
 /// Copies the audio and video packets of a source into a fragmented MP4 that is served while it grows.
 /// Runs on one dedicated thread, which owns every FFmpeg pointer it creates.
 struct Remuxer: Sendable {
@@ -213,9 +270,6 @@ struct Remuxer: Sendable {
                 outcome = .failed((error as? VideoEngineError) ?? .readFailed(code: FF.eio), run.progress)
             }
         }
-        // The session deletes the file when it stops a run, but a run stopped before its output opened
-        // creates the file afterwards.
-        if run.control.isStopped { try? FileManager.default.removeItem(at: run.fileURL) }
         contentChanged()
         let progress = run.progress
         let index = run.index
@@ -228,6 +282,7 @@ struct Remuxer: Sendable {
             ("segments", String(index?.segmentCount ?? 0)), ("longest", String(format: "%.3f", longest)),
             ("ms", String(milliseconds(since: run.started))),
             ("lead_s", String(format: "%.1f", progress.mediaSeconds - run.playhead)),
+            ("limit_mb", String(run.store.memoryLimit >> 20)), ("spilled_mb", String(progress.spilledBytes >> 20)),
             ("avail_mb", String(os_proc_available_memory() >> 20)), ("thermal", EngineDiagnostics.thermalState()),
         ])
         // RFC 8216 requires every rounded segment duration to stay within the target.
@@ -252,6 +307,7 @@ struct Remuxer: Sendable {
     }
 
     private func remux(forceAudioReencode: Bool, retryableAudio: inout Bool) throws {
+        run.store.reset()
         let source = try makeSource()
         run.attach(source)
         let opening = StageTimer("open")
@@ -297,9 +353,9 @@ struct Remuxer: Sendable {
 
         let run = self.run
         let contentChanged = self.contentChanged
-        let output = try MuxOutput(formatName: "mp4", fileURL: run.fileURL, bufferSize: options.ioBufferBytes) { bytes, total in
-            run.recordWrite(total: total)
+        let output = try MuxOutput(formatName: "mp4", store: run.store, bufferSize: options.ioBufferBytes) { bytes in
             sealer.append(bytes)
+            run.releaseWatched()
             contentChanged()
         }
         defer { output.close() }
@@ -771,11 +827,11 @@ struct Remuxer: Sendable {
             return true
         }
 
-        var gate = PaceGate(lead: options.paceLeadSeconds, headroom: TimeInterval(sealer.index.targetDuration))
+        var gate = PaceGate(lead: options.paceLeadSeconds, targetDuration: TimeInterval(sealer.index.targetDuration))
         let mediaBytesPerSecond = Self.mediaBytesPerSecond(of: input.context, size: run.sourceSize)
         run.control.extendDeadline(by: options.stallTimeout)
         while true {
-            try pace(videoSeconds: videoSeconds, gate: &gate, mediaBytesPerSecond: mediaBytesPerSecond)
+            try pace(videoSeconds: videoSeconds, segments: sealer.sealedSegments, gate: &gate, mediaBytesPerSecond: mediaBytesPerSecond)
             // The viewer waits on the first segments; once one is listed and 8 s are ready, production
             // yields to the interface.
             if !yielded, sawSegment, videoSeconds - run.playhead >= 8 {
@@ -953,19 +1009,25 @@ struct Remuxer: Sendable {
 
     /// Waits while the gate holds production back, so a large file is only downloaded as far as it is
     /// watched. Small sources are never paced.
-    private func pace(videoSeconds: TimeInterval, gate: inout PaceGate, mediaBytesPerSecond: Double?) throws {
+    private func pace(
+        videoSeconds: TimeInterval, segments: Int, gate: inout PaceGate, mediaBytesPerSecond: Double?
+    ) throws {
         if run.control.isStopped { throw CancellationError() }
         guard let size = run.sourceSize, size >= options.paceMinSourceBytes else { return }
-        if videoSeconds - run.playhead > options.paceLeadSeconds {
+        if videoSeconds - run.playhead > min(options.paceLeadSeconds, PaceGate.leastLead) {
             let link = run.link
             gate.lead = PaceGate.lead(
                 base: options.paceLeadSeconds, latency: link.latency, bytesPerSecond: link.bytesPerSecond,
-                mediaBytesPerSecond: mediaBytesPerSecond
+                mediaBytesPerSecond: mediaBytesPerSecond, memoryBytes: run.store.memoryLimit,
+                // Next to the lead: the segment under way, and what is kept behind from the start of its segment on.
+                reserve: RemuxRun.keptBehind + 2 * gate.targetDuration
             )
         }
         func allows() -> Bool {
             let now = Double(DispatchTime.now().uptimeNanoseconds) / 1e9
-            return gate.allows(produced: videoSeconds, playhead: run.playhead, playerWaiting: run.playerWaiting, now: now)
+            return gate.allows(
+                produced: videoSeconds, playhead: run.playhead, playerWaiting: run.playerWaiting, segments: segments, now: now
+            )
         }
         guard !allows() else { return }
         run.setPaced(true)

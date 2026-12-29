@@ -45,6 +45,9 @@ public struct RemuxOptions: Sendable {
     public var paceLeadSeconds: TimeInterval = 75
     /// Smaller sources are remuxed to the end without pacing, so scrubbing never waits on them.
     public var paceMinSourceBytes: Int64 = 200 << 20
+    /// How much output may be held in memory; past it, blocks go to a file in `tempDirectory`. Nil is a quarter of
+    /// what the system still allows the app, 1 GB at most (v3.3.0).
+    public var memoryBytes: Int?
     /// Seconds allowed for opening the source and reading its stream info.
     public var openTimeout: TimeInterval = 30
     /// Seconds without a new packet before the run fails with `.timedOut`.
@@ -59,6 +62,7 @@ public struct RemuxOptions: Sendable {
 }
 
 public struct RemuxProgress: Sendable, Equatable {
+    /// Everything produced so far, held or not.
     public var bytesWritten: Int64
     /// Media time produced so far, on the output timeline (0 at the run's start point).
     public var mediaSeconds: TimeInterval
@@ -68,6 +72,17 @@ public struct RemuxProgress: Sendable, Equatable {
     public var sealedSeconds: TimeInterval = 0
     /// The playlist's target duration, after which a player reads it again; 0 until the source is open (v3.2.0).
     public var targetDuration: TimeInterval = 0
+    /// Output before this was released once the playhead had passed it: a player can go back to here and no further,
+    /// though the playlist still lists the rest (v3.3.0). `seekReusing(to:)` knows; an app that seeks the item
+    /// itself has to look.
+    public var heldFromSeconds: TimeInterval = 0
+    /// The player asked for released output, as Picture in Picture's skip back can make it do. It goes on asking for
+    /// 30 s and then pauses where it was; either seek of its position makes a new run (v3.3.0).
+    public var wantsReleased = false
+    /// Output held in memory and on disk now, and everything that went to disk so far (v3.3.0).
+    public var memoryBytes = 0
+    public var diskBytes = 0
+    public var spilledBytes: Int64 = 0
     public var packets: Int
     /// True while production waits for the playhead.
     public var isPaced: Bool
@@ -104,7 +119,7 @@ public struct RemuxProgress: Sendable, Equatable {
 
 public enum RemuxEvent: Sendable {
     case opened(MediaInfo)
-    /// The init segment is on disk. `videoSampleEntry` (hvc1, hev1, avc1, ...) is the first thing to check
+    /// The init segment is written. `videoSampleEntry` (hvc1, hev1, avc1, ...) is the first thing to check
     /// when the picture stays black.
     case headerWritten(initBytes: Int, videoSampleEntry: String?)
     /// The output timeline starts at movie time `origin`: the earliest first timestamp of the copied

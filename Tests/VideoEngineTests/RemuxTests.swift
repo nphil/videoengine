@@ -253,6 +253,29 @@ struct RemuxSessionTests {
         #expect(ahead.url != first)
     }
 
+    /// Left paused, the run ends its playlist and holds nothing; the next position needs a new run.
+    @Test func aRestingRunFreesItsOutput() async throws {
+        let fixture = try Fixture.url("h264-aac-60s.mkv")
+        let session = RemuxSession(sourceFactory: { try GatedSource(fixture, stopAt: 229_974) })
+        defer { session.stop() }
+        let first = try await session.start()
+        let deadline = ContinuousClock.now + .seconds(30)
+        while session.progress.sealedSeconds < 20, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(session.progress.memoryBytes > 0 && session.progress.diskBytes == 0)
+        #expect(!session.isResting)
+
+        session.rest()
+        #expect(session.isResting)
+        #expect(session.progress.memoryBytes == 0)
+        let (listing, _) = try await URLSession.shared.data(from: first.deletingLastPathComponent().appending(path: "index.m3u8"))
+        #expect(String(decoding: listing, as: UTF8.self).contains("#EXT-X-ENDLIST"))
+        let on = try await session.seekReusing(to: 10)
+        #expect(!on.reused && on.url != first)
+        #expect(!session.isResting)
+    }
+
     @Test func aTargetIsReusableOnlyInsideTheSealedRangeOfTheRun() {
         #expect(RemuxSession.reusableItemTime(for: 30, origin: 0.04, sealedDuration: 50) == 30 - 0.04)
         #expect(RemuxSession.reusableItemTime(for: 0.04, origin: 0.04, sealedDuration: 50) == 0)
@@ -262,6 +285,9 @@ struct RemuxSessionTests {
         #expect(RemuxSession.reusableItemTime(for: 90, origin: 0, sealedDuration: 50) == nil)
         #expect(RemuxSession.reusableItemTime(for: 5, origin: 0, sealedDuration: 0) == nil)
         #expect(RemuxSession.reusableItemTime(for: .nan, origin: 0, sealedDuration: 50) == nil)
+        // Released behind the playhead.
+        #expect(RemuxSession.reusableItemTime(for: 19, origin: 0, heldFrom: 20, sealedDuration: 50) == nil)
+        #expect(RemuxSession.reusableItemTime(for: 20, origin: 0, heldFrom: 20, sealedDuration: 50) == 20)
     }
 
     /// The fixture has no Dolby Vision, so this covers what the option changes around the stream: the

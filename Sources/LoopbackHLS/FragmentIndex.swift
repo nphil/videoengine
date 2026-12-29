@@ -6,8 +6,8 @@ import os
 /// AVPlayer will not play an open-ended progressive download of a growing file, but it streams a
 /// playlist of bounded byte ranges.
 ///
-/// The producer seals each segment once its bytes are on disk, with the duration it measured, so every
-/// listed range is complete and nothing re-reads the file. The target duration is fixed up front:
+/// The producer seals each segment once its bytes are written, with the duration it measured, so every
+/// listed range is complete and nothing re-reads the stream. The target duration is fixed up front:
 /// RFC 8216 forbids changing it while the playlist grows, and AVPlayer paces its reloads by it.
 public final class FragmentIndex: Sendable {
     private struct State: Sendable {
@@ -63,6 +63,32 @@ public final class FragmentIndex: Sendable {
     /// Seconds of media the sealed segments cover, counted from the start of the file's timeline: a position
     /// below it is in a segment the playlist lists.
     public var sealedDuration: TimeInterval { state.withLock { $0.segments.reduce(0) { $0 + $1.duration } } }
+
+    /// Where in the file the sealed segment that covers `time` starts, seconds on the file's timeline; past the
+    /// last one, where that ends.
+    public func offset(at time: TimeInterval) -> Int64 {
+        state.withLock { state in
+            var end = 0.0
+            for segment in state.segments {
+                end += segment.duration
+                if time < end { return segment.byteRange?.offset ?? 0 }
+            }
+            return state.sealedEnd
+        }
+    }
+
+    /// When the first sealed segment starts that lies at or after `offset`: a position from there on can be played
+    /// from the bytes from `offset` on.
+    public func time(from offset: Int64) -> TimeInterval {
+        state.withLock { state in
+            var start = 0.0
+            for segment in state.segments {
+                if let range = segment.byteRange, range.offset >= offset { return start }
+                start += segment.duration
+            }
+            return start
+        }
+    }
 
     /// The current media playlist, or nil until the init segment and one segment are sealed.
     public func playlist() -> String? {

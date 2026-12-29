@@ -21,10 +21,11 @@ public struct RemuxSeek: Sendable, Equatable {
 }
 
 /// Plays a source AVPlayer cannot open directly (Matroska, for instance) by copying its audio and video
-/// into a fragmented MP4 that grows on disk and is served as HLS from 127.0.0.1. No re-encoding.
+/// into a growing fragmented MP4 that is served as HLS from 127.0.0.1. No re-encoding. The output passes through
+/// memory: what the playhead has left behind is released, and only what does not fit goes to a file (v3.3.0).
 ///
 /// `start(at:)` returns the playlist URL for AVPlayer. Each `seek(to:)` begins a new run at that point
-/// with its own URL. `stop()` ends the run and deletes its file; it also runs on deinit.
+/// with its own URL. `stop()` ends the run and frees its output; it also runs on deinit.
 public final class RemuxSession: Sendable {
     /// Forward buffer for the AVPlayerItem: the playlist grows in real time, so a larger buffer only
     /// makes AVPlayer wait for fragments that do not exist yet.
@@ -110,7 +111,7 @@ public final class RemuxSession: Sendable {
     }
 
     /// `seek(to:)` that keeps the current run when the target is already in what it produced (v2.2.0). A
-    /// target inside the run's sealed segments, at or after its origin, needs no new run: the item is seeked
+    /// target inside the run's sealed segments that is still held needs no new run: the item is seeked
     /// to `itemTime` on the same URL, with nothing downloaded again, and pacing follows the playhead as it
     /// moves back. Any other target, including one past what the run has sealed, or after a failed run,
     /// behaves as `seek(to:)`. Audio and subtitle choices are fixed by `options`, so a run's output always
@@ -136,7 +137,16 @@ public final class RemuxSession: Sendable {
         }
     }
 
-    /// Ends the current run, deletes its file and finishes `events`. Idempotent.
+    /// For a player left paused for long: production ends and the output is freed, while the item keeps the picture it
+    /// shows (v3.3.0). It can play on only from a new run: `seek(to:)` its position, as `isResting` tells. A paused
+    /// item otherwise costs a segment every half minute, since AVPlayer gives up on a playlist that stands still.
+    public func rest() {
+        state.withLock { $0.active?.run }?.rest()
+    }
+
+    public var isResting: Bool { state.withLock { $0.active?.run }?.isResting ?? false }
+
+    /// Ends the current run, frees its output and finishes `events`. Idempotent.
     public func stop() {
         let active = state.withLock { state -> Active? in
             state.stopped = true
@@ -160,17 +170,18 @@ public final class RemuxSession: Sendable {
 
     private func launch(at time: TimeInterval, replacingCurrent: Bool) async throws -> URL {
         if !replacingCurrent, let url = try currentURL() { return url }
-        let fileURL = options.tempDirectory.appendingPathComponent("\(options.tempFilePrefix)\(UUID().uuidString).mp4")
-        let run = RemuxRun(fileURL: fileURL, startTime: max(0, time), openTimeout: options.openTimeout, logger: logger)
+        let store = StreamStore(
+            memoryLimit: options.memoryBytes ?? RemuxRun.memoryLimit(),
+            spillFile: options.tempDirectory.appendingPathComponent("\(options.tempFilePrefix)\(UUID().uuidString)")
+        )
+        let run = RemuxRun(store: store, startTime: max(0, time), openTimeout: options.openTimeout, logger: logger)
         // A copy, so the server's log closure does not keep the session alive.
         let loopLogger = logger
         let server = LoopbackServer(routes: [
             LoopbackRoute(path: "/master.m3u8", .playlist({ run.multivariantPlaylist() })),
             LoopbackRoute(path: "/index.m3u8", .playlist({ run.playlist() })),
             LoopbackRoute(path: "/subs/", .generated({ run.subtitleResponse($0) })),
-            LoopbackRoute(path: "/media.mp4", .growingFile(
-                fileURL, availableBytes: { run.bytesWritten }, isComplete: { run.isComplete }, contentType: "video/mp4"
-            )),
+            LoopbackRoute(path: "/media.mp4", .growing(store, isComplete: { run.isComplete }, contentType: "video/mp4")),
         ], queueLabel: "videoengine-remux", log: { loopLogger.loopback($0, $1) })
         EngineDiagnostics.track(server)
         let base: URL
@@ -210,10 +221,12 @@ public final class RemuxSession: Sendable {
     }
 
     /// Where on the output timeline a movie time lies when a run with this origin has sealed segments for
-    /// `sealedDuration` seconds, or nil when it lies before the run's start or past what it has sealed.
-    static func reusableItemTime(for time: TimeInterval, origin: TimeInterval, sealedDuration: TimeInterval) -> TimeInterval? {
+    /// `sealedDuration` seconds and holds them from `heldFrom` on, or nil when it lies outside those.
+    static func reusableItemTime(
+        for time: TimeInterval, origin: TimeInterval, heldFrom: TimeInterval = 0, sealedDuration: TimeInterval
+    ) -> TimeInterval? {
         let itemTime = time - origin
-        return itemTime >= 0 && itemTime < sealedDuration ? itemTime : nil
+        return itemTime >= heldFrom && itemTime < sealedDuration ? itemTime : nil
     }
 
     private func reusableSeek(to time: TimeInterval) throws -> RemuxSeek? {
@@ -221,9 +234,14 @@ public final class RemuxSession: Sendable {
             if state.stopped { throw CancellationError() }
             return state.active
         }
-        guard let active, !active.run.isFailed, let origin = active.run.origin, let index = active.run.index else { return nil }
-        let sealed = index.sealedDuration
-        guard let itemTime = Self.reusableItemTime(for: time, origin: origin, sealedDuration: sealed) else { return nil }
+        guard let active, !active.run.isFailed, !active.run.isResting, let origin = active.run.origin else { return nil }
+        let progress = active.run.progress
+        // Its player waits for output that is gone, and only a new item ends that.
+        guard !progress.wantsReleased else { return nil }
+        let sealed = progress.sealedSeconds
+        guard let itemTime = Self.reusableItemTime(
+            for: time, origin: origin, heldFrom: progress.heldFromSeconds, sealedDuration: sealed
+        ) else { return nil }
         // The next playhead update would say the same; pacing need not wait for it to see the move.
         active.run.setPlayhead(itemTime)
         logger.event("remux-seek-reuse", [
@@ -245,6 +263,6 @@ public final class RemuxSession: Sendable {
         active.run.stop()
         if active.run.claimTerminal() { continuation.yield(.stopped(active.run.progress)) }
         active.server.stop()
-        try? FileManager.default.removeItem(at: active.run.fileURL)
+        active.run.store.close()
     }
 }

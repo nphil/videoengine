@@ -83,31 +83,36 @@ enum MP4 {
     }
 }
 
-/// A temporary file whose readable size and completion the test controls.
+/// A stream whose size so far and completion the test controls.
 final class GrowingFile: Sendable {
-    let url: URL
     let bytes: Data
-    private let state: OSAllocatedUnfairLock<(available: Int64, complete: Bool)>
+    let store: StreamStore
+    private let complete: OSAllocatedUnfairLock<Bool>
 
     init(_ bytes: Data, available: Int64, complete: Bool = false) throws {
         self.bytes = bytes
-        url = FileManager.default.temporaryDirectory.appendingPathComponent("loopback-\(UUID().uuidString).bin")
-        try bytes.write(to: url)
-        state = OSAllocatedUnfairLock(initialState: (available: available, complete: complete))
+        let spill = FileManager.default.temporaryDirectory.appendingPathComponent("loopback-\(UUID().uuidString).bin")
+        store = StreamStore(memoryLimit: 64 << 20, spillFile: spill, blockBytes: max(1_000, bytes.count / 24))
+        self.complete = OSAllocatedUnfairLock(initialState: complete)
+        grow(to: available)
     }
 
-    deinit { try? FileManager.default.removeItem(at: url) }
-
-    var available: Int64 { state.withLock { $0.available } }
-    var isComplete: Bool { state.withLock { $0.complete } }
+    var available: Int64 { store.end }
+    var isComplete: Bool { complete.withLock { $0 } }
 
     func update(available: Int64, complete: Bool) {
-        state.withLock { $0 = (available: available, complete: complete) }
+        grow(to: available)
+        self.complete.withLock { $0 = complete }
+    }
+
+    private func grow(to size: Int64) {
+        guard size > store.end else { return }
+        let failure = bytes[Int(store.end)..<Int(size)].withUnsafeBytes { store.append($0) }
+        #expect(failure == 0)
     }
 
     func route(_ path: String) -> LoopbackRoute {
-        LoopbackRoute(path: path, .growingFile(url, availableBytes: { self.available },
-                                               isComplete: { self.isComplete }, contentType: "video/mp4"))
+        LoopbackRoute(path: path, .growing(store, isComplete: { self.isComplete }, contentType: "video/mp4"))
     }
 }
 
